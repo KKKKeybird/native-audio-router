@@ -3,7 +3,7 @@
 // @name Native Audio Router
 // @description Choose a Windows output device from each Quick Settings mixer row
 // @description:zh-CN 在任务栏原生音量合成器中选择逐应用输出设备
-// @version 0.0.7
+// @version 0.0.8
 // @author KKKKeybird
 // @github https://github.com/KKKKeybird
 // @homepage https://github.com/KKKKeybird/native-audio-router
@@ -260,7 +260,10 @@ void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
         if (requested != selection.names.end() && UniqueName(selection, pending->applied)) {
             const auto index = static_cast<uint32_t>(requested - selection.names.begin());
             selection.index = static_cast<int32_t>(index);
-            if (reported && *reported == index) pendingSelections.erase(pending);
+            if (reported && *reported == index) {
+                 Wh_Log(L"Native output selection confirmed at index %u", index);
+                 pendingSelections.erase(pending);
+             }
             return;
         }
     }
@@ -269,13 +272,24 @@ void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
 
 void Select(const F::IInspectable& model, const Selection& shown, int32_t index) {
     const auto current = ReadSelection(model);
-    if (!current) return;
+    if (!current) {
+        Wh_Log(L"Output selection skipped: cannot read current native device list or selected index");
+        return;
+    }
     if (current->names != shown.names) {
+        Wh_Log(L"Output selection skipped: device list changed (shown=%zu, current=%zu); reopen menu",
+               shown.names.size(), current->names.size());
         std::erase_if(outputCache, [&model](const auto& entry) { return entry.model.get() == model; });
         return;
     }
-    if (!UniqueName(*current, current->names[index]) ||
-        !UniqueName(*current, current->names[current->index])) {
+    if (index < 0 || static_cast<size_t>(index) >= current->names.size()) {
+        Wh_Log(L"Output selection skipped: index %d is out of range", index);
+        return;
+    }
+    // The old device name may be ambiguous, but only the uniquely named
+    // destination is used for the pending selection. Windows owns the index.
+    if (!UniqueName(*current, current->names[index])) {
+        Wh_Log(L"Output selection skipped: destination name is ambiguous at index %d", index);
         return;
     }
     auto pending = FindPending(model);
@@ -283,9 +297,15 @@ void Select(const F::IInspectable& model, const Selection& shown, int32_t index)
     const auto& reported = current->names[current->index];
     const auto& requested = current->names[index];
     const bool awaiting = pending != pendingSelections.end() && now < pending->verifyUntil;
-    if (awaiting ? pending->applied == requested : current->index == index) return;
+    if (awaiting ? pending->applied == requested : current->index == index) {
+        Wh_Log(L"Output selection skipped: index %d is already selected or pending", index);
+        return;
+    }
     const auto property = Property(model, L"SelectedOutput");
-    if (!property) return;
+    if (!property) {
+        Wh_Log(L"Output selection skipped: SelectedOutput property unavailable");
+        return;
+    }
     winrt::hstring previous;
     const bool added = pending == pendingSelections.end();
     if (added) {
@@ -323,16 +343,31 @@ void ShowMenu(Row& row, const C::Slider& slider, const F::IInspectable& model,
         C::ToggleMenuFlyoutItem item;
         item.Text(shown.names[i]);
         item.IsChecked(i == shown.index);
-        item.IsEnabled(UniqueName(shown, shown.names[i]));
+        const bool enabled = UniqueName(shown, shown.names[i]);
+        item.IsEnabled(enabled);
+        if (!enabled) {
+            Wh_Log(L"Output menu item disabled: duplicate device name at index %d", i);
+        }
         const auto token = item.Click([weakSlider = winrt::make_weak(slider), weakModel = winrt::make_weak(model),
                                        snapshot = shown, i](auto&&, auto&&) {
-            if (stopping) return;
+            Wh_Log(L"Native output menu item clicked: index %d", i);
+            if (stopping) {
+                Wh_Log(L"Output selection skipped: module is stopping");
+                return;
+            }
             try {
                 const auto currentSlider = weakSlider.get();
-                const auto currentModel = currentSlider ? Model(currentSlider) : nullptr;
-                if (currentModel && currentModel == weakModel.get()) {
-                    Select(currentModel, snapshot, i);
+                if (!currentSlider) {
+                    Wh_Log(L"Output selection skipped: original slider no longer exists");
+                    return;
                 }
+                const auto currentModel = Model(currentSlider);
+                const auto shownModel = weakModel.get();
+                if (!currentModel || !shownModel || currentModel != shownModel) {
+                    Wh_Log(L"Output selection skipped: original row model unavailable or changed");
+                    return;
+                }
+                Select(currentModel, snapshot, i);
             } catch (...) {
                 Wh_Log(L"Native output selection failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
             }
