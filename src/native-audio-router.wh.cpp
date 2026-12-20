@@ -3,7 +3,7 @@
 // @name Native Audio Router
 // @description Choose a Windows output device from each Quick Settings mixer row
 // @description:zh-CN 在任务栏原生音量合成器中选择逐应用输出设备
-// @version 0.0.8
+// @version 0.0.9
 // @author KKKKeybird
 // @github https://github.com/KKKKeybird
 // @homepage https://github.com/KKKKeybird/native-audio-router
@@ -378,6 +378,8 @@ void ShowMenu(Row& row, const C::Slider& slider, const F::IInspectable& model,
     Wh_Log(L"Native output menu opened with %zu options, selected index %d",
            shown.names.size(), shown.index);
     row.menu.ShowAt(row.button);
+    Wh_Log(L"Output menu constrained to XAML root: %d",
+           static_cast<int>(row.menu.IsConstrainedToRootBounds()));
 }
 
 void StopRequest(Row& row) {
@@ -472,6 +474,8 @@ void AddRow(const C::Slider& slider) {
     C::Button button;
     C::ColumnDefinition column;
     C::MenuFlyout menu;
+    // Keep the menu in the Quick Settings XAML root for pointer input.
+    menu.ShouldConstrainToRootBounds(true);
     X::DispatcherTimer refresh;
     refresh.Interval(std::chrono::milliseconds(150));
     C::FontIcon icon;
