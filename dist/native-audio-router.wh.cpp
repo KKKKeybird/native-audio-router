@@ -1,15 +1,15 @@
 // ==WindhawkMod==
 // @id native-audio-router
-// @name Native Audio Router
+// @name Native Audio Router (automatic diagnostics)
 // @description Choose a Windows output device from each Quick Settings mixer row
 // @description:zh-CN 在任务栏原生音量合成器中选择逐应用输出设备
-// @version 0.0.9
+// @version 0.0.13
 // @author KKKKeybird
 // @github https://github.com/KKKKeybird
 // @homepage https://github.com/KKKKeybird/native-audio-router
 // @architecture x86-64
 // @include ShellHost.exe
-// @compilerOptions -lruntimeobject -loleaut32 -lole32
+// @compilerOptions -lruntimeobject -loleaut32 -lole32 -lgdi32 -ldwmapi -lversion -lshcore
 // @license MIT
 // ==/WindhawkMod==
 
@@ -54,12 +54,37 @@ Settings and Sound 联合测试，该模块会修改同一批音量行。
 
 See the [project repository](https://github.com/KKKKeybird/native-audio-router)
 for source and test status.
+
+### Issue #1 automatic diagnostics
+
+Use the output menu as usual. This build automatically writes
+`trace.log` and small pixel snapshots to the `menu-diagnostics` folder in
+Windhawk's mod storage, even with Windhawk debug logging turned off.
+If mod storage is unavailable, it uses the current user's temporary directory.
+It takes a snapshot when the menu first appears and up to two more when the
+pointer pauses at different positions. A red marker shows the pointer.
+
+The text log includes the snapshot's exact screen bounds and file path. It
+rotates at 2 MiB and keeps one previous file. The build cycles through 24
+snapshot files. Cursor sampling stops after 30 seconds or when the menu closes.
+Files stay on this computer. Images may contain device labels and nearby
+desktop content. Review them before sharing.
 */
 // ==/WindhawkModReadme==
 
+// ==WindhawkModSettings==
+/*
+- disableMenuPixelSnapshots: false
+  $name: Disable pixel snapshots
+  $description: Keep collecting automatic text logs without saving screenshots.
+*/
+// ==/WindhawkModSettings==
+
 #include <windows.h>
+#include <dwmapi.h>
 #include <unknwn.h>
 #include <mmdeviceapi.h>
+#include <shellscalingapi.h>
 #include <windhawk_utils.h>
 
 #undef GetCurrentTime
@@ -67,20 +92,32 @@ for source and test status.
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <vector>
+
+// Windhawk's MinGW headers hide this declaration at the default NTDDI level.
+STDAPI GetDpiForMonitor(HMONITOR monitor, MONITOR_DPI_TYPE type, UINT* x, UINT* y);
 
 namespace {
 
@@ -88,6 +125,66 @@ namespace X = winrt::Windows::UI::Xaml;
 namespace C = X::Controls;
 namespace F = winrt::Windows::Foundation;
 namespace Core = winrt::Windows::UI::Core;
+
+const std::filesystem::path& DiagnosticDirectory() {
+    [[clang::no_destroy]] static const auto directory = [] {
+        wchar_t storage[1024]{};
+        const size_t length = Wh_GetModStoragePath(storage, ARRAYSIZE(storage));
+        if (length && length < ARRAYSIZE(storage)) {
+            auto path = std::filesystem::path(storage) / L"menu-diagnostics";
+            std::error_code error;
+            std::filesystem::create_directories(path, error);
+            if (!error) return path;
+        }
+        const DWORD tempLength = GetTempPathW(ARRAYSIZE(storage), storage);
+        if (!tempLength || tempLength >= ARRAYSIZE(storage)) return std::filesystem::path{};
+        auto path = std::filesystem::path(storage) / L"native-audio-router-menu-diagnostics";
+        std::error_code error;
+        std::filesystem::create_directories(path, error);
+        return error ? std::filesystem::path{} : path;
+    }();
+    return directory;
+}
+
+void WriteDiagnostic(int line, PCWSTR format, ...) noexcept {
+    try {
+        wchar_t message[2048]{};
+        va_list args;
+        va_start(args, format);
+        const int formatted = std::vswprintf(message, ARRAYSIZE(message), format, args);
+        va_end(args);
+        if (formatted < 0) return;
+        char utf8[8192]{};
+        const int length = WideCharToMultiByte(CP_UTF8, 0, message, formatted,
+                                               utf8, sizeof(utf8), nullptr, nullptr);
+        if (!length) return;
+
+        const auto& directory = DiagnosticDirectory();
+        if (directory.empty()) return;
+        [[clang::no_destroy]] static std::mutex fileMutex;
+        std::lock_guard lock(fileMutex);
+        const auto path = directory / L"trace.log";
+        std::error_code error;
+        if (const auto size = std::filesystem::file_size(path, error); !error && size >= 2 * 1024 * 1024) {
+            const auto previous = directory / L"trace.previous.log";
+            if (!MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+        }
+        SYSTEMTIME utc{};
+        GetSystemTime(&utc);
+        char stamp[128]{};
+        std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ pid=%lu tid=%lu line=%d ",
+                      utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond,
+                      utc.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(), line);
+        std::ofstream file(path, std::ios::binary | std::ios::app);
+        file << stamp;
+        file.write(utf8, length);
+        file << '\n';
+    } catch (...) {
+        // Diagnostics must never interrupt ShellHost.
+    }
+}
+
+#define Trace(...) WriteDiagnostic(__LINE__, __VA_ARGS__)
 
 HRESULT (WINAPI* originalTemplate)(void*);
 HRESULT (WINAPI* originalFocus)(void*, void*);
@@ -125,6 +222,20 @@ struct EndpointNotifications : winrt::implements<EndpointNotifications, IMMNotif
 
 enum class MenuRequest { None, Warm, Open };
 
+struct MenuDiagnostics {
+    X::DispatcherTimer timer{nullptr};
+    winrt::event_token tick{};
+    winrt::event_token closed{};
+    std::vector<X::UIElement::PointerEntered_revoker> enters;
+    std::optional<POINT> lastCursor;
+    std::optional<POINT> lastImageCursor;
+    ULONGLONG cursorMovedAt{};
+    ULONGLONG deadline{};
+    bool loggedLayout{};
+    bool capturePixels{};
+    unsigned images{};
+};
+
 struct Row {
     winrt::weak_ref<C::Grid> grid;
     winrt::weak_ref<C::Slider> slider;
@@ -138,6 +249,7 @@ struct Row {
     ULONGLONG deadline{};
     MenuRequest request{MenuRequest::None};
     winrt::weak_ref<F::IInspectable> requestModel;
+    MenuDiagnostics diagnostics;
 };
 
 struct Mixer {
@@ -178,9 +290,9 @@ void StartEndpointWatch() {
         winrt::check_hresult(enumerator->RegisterEndpointNotificationCallback(notifications.get()));
         endpointEnumerator = std::move(enumerator);
         endpointNotifications = std::move(notifications);
-        Wh_Log(L"Audio endpoint change notifications registered");
+        Trace(L"Audio endpoint change notifications registered");
     } catch (...) {
-        Wh_Log(L"Endpoint notifications unavailable, device cache disabled (0x%08X)",
+        Trace(L"Endpoint notifications unavailable, device cache disabled (0x%08X)",
                static_cast<unsigned>(winrt::to_hresult().value));
     }
 }
@@ -261,7 +373,7 @@ void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
             const auto index = static_cast<uint32_t>(requested - selection.names.begin());
             selection.index = static_cast<int32_t>(index);
             if (reported && *reported == index) {
-                 Wh_Log(L"Native output selection confirmed at index %u", index);
+                 Trace(L"Native output selection confirmed at index %u", index);
                  pendingSelections.erase(pending);
              }
             return;
@@ -273,23 +385,23 @@ void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
 void Select(const F::IInspectable& model, const Selection& shown, int32_t index) {
     const auto current = ReadSelection(model);
     if (!current) {
-        Wh_Log(L"Output selection skipped: cannot read current native device list or selected index");
+        Trace(L"Output selection skipped: cannot read current native device list or selected index");
         return;
     }
     if (current->names != shown.names) {
-        Wh_Log(L"Output selection skipped: device list changed (shown=%zu, current=%zu); reopen menu",
+        Trace(L"Output selection skipped: device list changed (shown=%zu, current=%zu); reopen menu",
                shown.names.size(), current->names.size());
         std::erase_if(outputCache, [&model](const auto& entry) { return entry.model.get() == model; });
         return;
     }
     if (index < 0 || static_cast<size_t>(index) >= current->names.size()) {
-        Wh_Log(L"Output selection skipped: index %d is out of range", index);
+        Trace(L"Output selection skipped: index %d is out of range", index);
         return;
     }
     // The old device name may be ambiguous, but only the uniquely named
     // destination is used for the pending selection. Windows owns the index.
     if (!UniqueName(*current, current->names[index])) {
-        Wh_Log(L"Output selection skipped: destination name is ambiguous at index %d", index);
+        Trace(L"Output selection skipped: destination name is ambiguous at index %d", index);
         return;
     }
     auto pending = FindPending(model);
@@ -298,12 +410,12 @@ void Select(const F::IInspectable& model, const Selection& shown, int32_t index)
     const auto& requested = current->names[index];
     const bool awaiting = pending != pendingSelections.end() && now < pending->verifyUntil;
     if (awaiting ? pending->applied == requested : current->index == index) {
-        Wh_Log(L"Output selection skipped: index %d is already selected or pending", index);
+        Trace(L"Output selection skipped: index %d is already selected or pending", index);
         return;
     }
     const auto property = Property(model, L"SelectedOutput");
     if (!property) {
-        Wh_Log(L"Output selection skipped: SelectedOutput property unavailable");
+        Trace(L"Output selection skipped: SelectedOutput property unavailable");
         return;
     }
     winrt::hstring previous;
@@ -326,10 +438,430 @@ void Select(const F::IInspectable& model, const Selection& shown, int32_t index)
         throw;
     }
     pending->verifyUntil = GetTickCount64() + 1500;
-    Wh_Log(L"Requested native output index %d", index);
+    Trace(L"Requested native output index %d", index);
+}
+
+int DpiContextKind(HANDLE context) {
+    using AreEqual = BOOL(WINAPI*)(HANDLE, HANDLE);
+    static const auto equal = reinterpret_cast<AreEqual>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "AreDpiAwarenessContextsEqual"));
+    if (!equal || !context) return 0;
+    for (int kind = -1; kind >= -5; --kind) {
+        if (equal(context, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(kind)))) return kind;
+    }
+    return 0;
+}
+
+void LogHitWindow(PCWSTR label, HWND window, bool detailed = false) {
+    if (!window) {
+        Trace(L"Menu probe: %ls: no window", label);
+        return;
+    }
+    wchar_t className[128]{};
+    GetClassNameW(window, className, ARRAYSIZE(className));
+    RECT rect{};
+    const bool hasRect = GetWindowRect(window, &rect);
+    DWORD process{};
+    GetWindowThreadProcessId(window, &process);
+    using GetWindowDpi = UINT(WINAPI*)(HWND);
+    static const auto getWindowDpi = reinterpret_cast<GetWindowDpi>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    Trace(L"Menu probe: %ls HWND=%p root=%p class=%ls ShellHost=%d dpi=%u rectValid=%d windowRect=(%ld,%ld)-(%ld,%ld)",
+           label, window, GetAncestor(window, GA_ROOT), className,
+           static_cast<int>(process == GetCurrentProcessId()), getWindowDpi ? getWindowDpi(window) : 0,
+           static_cast<int>(hasRect), rect.left, rect.top, rect.right, rect.bottom);
+    if (!detailed) return;
+    using GetContext = HANDLE(WINAPI*)(HWND);
+    static const auto getContext = reinterpret_cast<GetContext>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowDpiAwarenessContext"));
+    RECT frame{}, client{};
+    const HRESULT frameResult = DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                                      &frame, sizeof(frame));
+    const bool hasClient = GetClientRect(window, &client);
+    POINT origin{};
+    const bool hasOrigin = ClientToScreen(window, &origin);
+    Trace(L"Menu probe: HWND=%p parent=%p owner=%p threadDpiContextOfWindow=%d style=0x%08X exStyle=0x%08X monitor=%p DWMPhysicalHr=0x%08X physicalFrame=(%ld,%ld)-(%ld,%ld) clientValid=%d clientSize=(%ld,%ld) clientOriginValid=%d clientScreen=(%ld,%ld)",
+           window, GetAncestor(window, GA_PARENT), GetWindow(window, GW_OWNER),
+           getContext ? DpiContextKind(getContext(window)) : 0,
+           static_cast<unsigned>(GetWindowLongPtrW(window, GWL_STYLE)),
+           static_cast<unsigned>(GetWindowLongPtrW(window, GWL_EXSTYLE)),
+           MonitorFromWindow(window, MONITOR_DEFAULTTONULL), static_cast<unsigned>(frameResult),
+           frame.left, frame.top, frame.right, frame.bottom,
+           static_cast<int>(hasClient), client.right, client.bottom, static_cast<int>(hasOrigin), origin.x, origin.y);
+}
+
+void LogComponentVersion(PCWSTR label, HMODULE module) {
+    wchar_t path[1024]{};
+    if (!module || !GetModuleFileNameW(module, path, ARRAYSIZE(path))) {
+        Trace(L"Menu probe: %ls not loaded or module path unavailable", label);
+        return;
+    }
+    const DWORD length = GetFileVersionInfoSizeW(path, nullptr);
+    std::vector<BYTE> data(length);
+    void* value{};
+    UINT valueSize{};
+    if (!length || !GetFileVersionInfoW(path, 0, length, data.data()) ||
+        !VerQueryValueW(data.data(), L"\\", &value, &valueSize) ||
+        valueSize < sizeof(VS_FIXEDFILEINFO)) {
+        Trace(L"Menu probe: %ls file version unavailable", label);
+        return;
+    }
+    const auto& version = *static_cast<const VS_FIXEDFILEINFO*>(value);
+    Trace(L"Menu probe: %ls file version=%u.%u.%u.%u", label,
+           HIWORD(version.dwFileVersionMS), LOWORD(version.dwFileVersionMS),
+           HIWORD(version.dwFileVersionLS), LOWORD(version.dwFileVersionLS));
+}
+
+void LogMenuEnvironment() {
+    using ThreadContext = HANDLE(WINAPI*)();
+    static const auto getThreadContext = reinterpret_cast<ThreadContext>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetThreadDpiAwarenessContext"));
+    constexpr PCWSTR versionKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    wchar_t build[32]{}, displayVersion[32]{};
+    DWORD buildSize = sizeof(build);
+    DWORD displaySize = sizeof(displayVersion);
+    DWORD ubr{}, ubrSize = sizeof(ubr);
+    RegGetValueW(HKEY_LOCAL_MACHINE, versionKey, L"CurrentBuildNumber", RRF_RT_REG_SZ,
+                 nullptr, build, &buildSize);
+    RegGetValueW(HKEY_LOCAL_MACHINE, versionKey, L"DisplayVersion", RRF_RT_REG_SZ,
+                 nullptr, displayVersion, &displaySize);
+    const auto ubrStatus = RegGetValueW(HKEY_LOCAL_MACHINE, versionKey, L"UBR", RRF_RT_REG_DWORD,
+                                        nullptr, &ubr, &ubrSize);
+    Trace(L"Menu probe: Windows=%ls build=%ls UBR=%lu UBRstatus=%ld threadDpiContext=%d remoteSession=%d",
+           displayVersion, build, ubr, ubrStatus, getThreadContext ? DpiContextKind(getThreadContext()) : 0,
+           GetSystemMetrics(SM_REMOTESESSION));
+    LogComponentVersion(L"ShellHost.exe", GetModuleHandleW(nullptr));
+    LogComponentVersion(L"ControlCenter.dll", GetModuleHandleW(L"ControlCenter.dll"));
+    LogComponentVersion(L"Windows.UI.Xaml.dll", GetModuleHandleW(L"Windows.UI.Xaml.dll"));
+    Trace(L"Menu probe: resolved mixer hooks template=%d focus=%d loaded=%d",
+           static_cast<int>(originalTemplate != nullptr), static_cast<int>(originalFocus != nullptr),
+           static_cast<int>(originalLoaded != nullptr));
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM) -> BOOL {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        const bool hasPhysicalMode = EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode);
+        UINT dpiX{}, dpiY{};
+        const HRESULT dpiResult = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+        Trace(L"Menu probe: monitor=%p primary=%d reportedRect=(%ld,%ld)-(%ld,%ld) work=(%ld,%ld)-(%ld,%ld) physicalModeValid=%d physicalOrigin=(%ld,%ld) physicalSize=(%lu,%lu) rotation=%lu dpiHr=0x%08X effectiveDpi=(%u,%u)",
+               monitor, static_cast<int>((info.dwFlags & MONITORINFOF_PRIMARY) != 0),
+               info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right, info.rcMonitor.bottom,
+               info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom,
+               static_cast<int>(hasPhysicalMode), mode.dmPosition.x, mode.dmPosition.y,
+               mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayOrientation,
+               static_cast<unsigned>(dpiResult), dpiX, dpiY);
+        return TRUE;
+    }, 0);
+}
+
+void LogMenuCursor(PCWSTR reason) {
+    POINT physical{}, logical{};
+    if (!GetPhysicalCursorPos(&physical)) {
+        Trace(L"Menu probe: %ls: GetPhysicalCursorPos failed: %lu", reason, GetLastError());
+        return;
+    }
+    const bool hasLogical = GetCursorPos(&logical);
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    const HMONITOR handle = MonitorFromPoint(physical, MONITOR_DEFAULTTONULL);
+    const bool hasMonitor = handle && GetMonitorInfoW(handle, &monitor);
+    Trace(L"Menu probe: %ls cursorPhysical=(%ld,%ld) cursorLogicalValid=%d cursorLogical=(%ld,%ld) monitorValid=%d primary=%d monitor=(%ld,%ld)-(%ld,%ld) work=(%ld,%ld)-(%ld,%ld)",
+           reason, physical.x, physical.y, static_cast<int>(hasLogical), logical.x, logical.y,
+           static_cast<int>(hasMonitor), static_cast<int>((monitor.dwFlags & MONITORINFOF_PRIMARY) != 0),
+           monitor.rcMonitor.left, monitor.rcMonitor.top, monitor.rcMonitor.right, monitor.rcMonitor.bottom,
+           monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.right, monitor.rcWork.bottom);
+    const auto hit = WindowFromPhysicalPoint(physical);
+    LogHitWindow(L"window under physical cursor", hit, wcscmp(reason, L"sample") != 0);
+    if (hasLogical && wcscmp(reason, L"sample") != 0) {
+        const auto logicalHit = WindowFromPoint(logical);
+        Trace(L"Menu probe: logical hit HWND=%p sameAsPhysical=%d", logicalHit,
+               static_cast<int>(logicalHit == hit));
+    }
+}
+
+void SaveMenuPixelSnapshot(POINT cursor, unsigned number) {
+    using SetThreadDpi = HANDLE(WINAPI*)(HANDLE);
+    static const auto setThreadDpi = reinterpret_cast<SetThreadDpi>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
+    // -4 is DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+    const HANDLE previousDpi = setThreadDpi ? setThreadDpi(reinterpret_cast<HANDLE>(-4)) : nullptr;
+    if (!previousDpi) {
+        Trace(L"Menu probe: snapshot skipped, physical-pixel DPI context unavailable");
+        return;
+    }
+    struct RestoreDpiContext {
+        SetThreadDpi set;
+        HANDLE previous;
+        ~RestoreDpiContext() { set(previous); }
+    } restoreDpi{setThreadDpi, previousDpi};
+    constexpr LONG halfWidth = 192;
+    constexpr LONG halfHeight = 120;
+    const auto monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
+    MONITORINFO monitorInfo{sizeof(MONITORINFO)};
+    if (!monitor || !GetMonitorInfoW(monitor, &monitorInfo)) {
+        Trace(L"Menu probe: snapshot skipped, cursor monitor unavailable");
+        return;
+    }
+    const auto& display = monitorInfo.rcMonitor;
+    const RECT crop{std::max(display.left, cursor.x - halfWidth),
+                    std::max(display.top, cursor.y - halfHeight),
+                    std::min(display.right, cursor.x + halfWidth),
+                    std::min(display.bottom, cursor.y + halfHeight)};
+    const LONG width = crop.right - crop.left;
+    const LONG height = crop.bottom - crop.top;
+    if (width <= 0 || height <= 0) return;
+
+    std::vector<uint32_t> pixels(static_cast<size_t>(width) * height);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    info.bmiHeader.biSizeImage = static_cast<DWORD>(pixels.size() * sizeof(pixels.front()));
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) {
+        Trace(L"Menu probe: snapshot could not get the screen DC");
+        return;
+    }
+    HDC memory = CreateCompatibleDC(screen);
+    void* bits{};
+    HBITMAP bitmap = memory ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0)
+                            : nullptr;
+    HGDIOBJ previous = bitmap ? SelectObject(memory, bitmap) : nullptr;
+    const bool selected = previous && previous != HGDI_ERROR;
+    const bool captured = selected &&
+        BitBlt(memory, 0, 0, width, height, screen, crop.left, crop.top, SRCCOPY | CAPTUREBLT) &&
+        GdiFlush();
+    const DWORD captureError = captured ? ERROR_SUCCESS : GetLastError();
+    if (captured) std::copy_n(static_cast<const uint32_t*>(bits), pixels.size(), pixels.begin());
+    if (selected) SelectObject(memory, previous);
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (!captured) {
+        Trace(L"Menu probe: screen pixel capture failed (Win32 error %lu)", captureError);
+        return;
+    }
+
+    const LONG x = cursor.x - crop.left;
+    const LONG y = cursor.y - crop.top;
+    for (LONG offset : {-8L, -7L, -6L, -5L, 5L, 6L, 7L, 8L}) {
+        if (x + offset >= 0 && x + offset < width) pixels[static_cast<size_t>(y) * width + x + offset] = 0x00FF3333;
+        if (y + offset >= 0 && y + offset < height) pixels[static_cast<size_t>(y + offset) * width + x] = 0x00FF3333;
+    }
+
+    const auto& folder = DiagnosticDirectory();
+    if (folder.empty()) {
+        Trace(L"Menu probe: could not resolve snapshot storage");
+        return;
+    }
+    static std::atomic_uint nextSnapshot{};
+    const auto path = folder / (L"menu-" + std::to_wstring(nextSnapshot.fetch_add(1) % 24) + L".bmp");
+    BITMAPFILEHEADER header{};
+    header.bfType = 0x4D42;
+    header.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    header.bfSize = header.bfOffBits + info.bmiHeader.biSizeImage;
+    std::ofstream file(path, std::ios::binary);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+    file.write(reinterpret_cast<const char*>(pixels.data()), info.bmiHeader.biSizeImage);
+    file.close();
+    Trace(L"Menu probe: snapshot %u rectPhysical=(%ld,%ld)-(%ld,%ld) cursorPhysical=(%ld,%ld) cursorInImage=(%ld,%ld) file=%ls",
+           number, crop.left, crop.top, crop.right, crop.bottom, cursor.x, cursor.y, x, y, path.c_str());
+}
+
+void LogElementBounds(PCWSTR label, int index, const X::FrameworkElement& element) {
+    const auto size = element.ActualSize();
+    const auto bounds = element.TransformToVisual(nullptr).TransformBounds({0, 0, size.x, size.y});
+    const auto root = element.XamlRoot();
+    Trace(L"Menu probe: %ls index=%d XAML DIP rect=(%.2f,%.2f %.2fx%.2f) scale=%.3f",
+           label, index, bounds.X, bounds.Y, bounds.Width, bounds.Height,
+           root ? root.RasterizationScale() : 0.0);
+    const auto peer = X::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(element);
+    if (peer) {
+        const auto screen = peer.GetBoundingRectangle();
+        Trace(L"Menu probe: %ls index=%d UIA screen rect=(%.2f,%.2f %.2fx%.2f)",
+               label, index, screen.X, screen.Y, screen.Width, screen.Height);
+    } else {
+        Trace(L"Menu probe: %ls index=%d has no automation peer", label, index);
+    }
+}
+
+void LogMenuLayout(const Row& row) {
+    const auto root = row.button.XamlRoot();
+    if (!root) return;
+    const auto size = root.Size();
+    Trace(L"Menu probe: root DIP size=%.2fx%.2f scale=%.3f monitorCount=%d remoteSession=%d",
+           size.Width, size.Height, root.RasterizationScale(),
+           GetSystemMetrics(SM_CMONITORS), GetSystemMetrics(SM_REMOTESESSION));
+    LogHitWindow(L"foreground window", GetForegroundWindow(), true);
+    DWORD windowBudget = 24;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM context) -> BOOL {
+        auto& remaining = *reinterpret_cast<DWORD*>(context);
+        if (IsWindowVisible(window)) {
+            LogHitWindow(L"visible ShellHost UI-thread window", window, true);
+            --remaining;
+        }
+        return remaining != 0;
+    }, reinterpret_cast<LPARAM>(&windowBudget));
+    LogElementBounds(L"anchor", -1, row.button);
+    if (const auto content = root.Content().try_as<X::FrameworkElement>()) {
+        LogElementBounds(L"root content", -1, content);
+    }
+    const auto popups = X::Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(root);
+    Trace(L"Menu probe: open popups in anchor root=%u", popups.Size());
+    for (uint32_t i = 0; i < std::min(popups.Size(), 12u); ++i) {
+        const auto popup = popups.GetAt(i);
+        Trace(L"Menu probe: root popup index=%u open=%d offsetDip=(%.2f,%.2f)",
+               i, static_cast<int>(popup.IsOpen()), popup.HorizontalOffset(), popup.VerticalOffset());
+        if (const auto bounds = popup.try_as<C::Primitives::IPopup3>()) {
+            Trace(L"Menu probe: root popup index=%u requestedConstraint=%d actualConstraint=%d",
+                   i, static_cast<int>(bounds.ShouldConstrainToRootBounds()),
+                   static_cast<int>(bounds.IsConstrainedToRootBounds()));
+        }
+        if (const auto child = popup.Child().try_as<X::FrameworkElement>()) {
+            Trace(L"Menu probe: root popup index=%u childClass=%ls", i, winrt::get_class_name(child).c_str());
+            LogElementBounds(L"popup child", static_cast<int>(i), child);
+        }
+    }
+    for (size_t i = 0; i < std::min<size_t>(row.itemClicks.size(), 32); ++i) {
+        const auto& item = row.itemClicks[i].first;
+        const auto parent = X::Media::VisualTreeHelper::GetParent(item);
+        if (i == 0 && parent) {
+            auto node = parent;
+            for (unsigned depth = 0; node && depth < 10; ++depth) {
+                Trace(L"Menu probe: first item ancestor depth=%u class=%ls",
+                       depth + 1, winrt::get_class_name(node).c_str());
+                node = X::Media::VisualTreeHelper::GetParent(node);
+            }
+        }
+        Trace(L"Menu probe: item index=%zu sameRootAsAnchor=%d enabled=%d",
+               i, static_cast<int>(item.XamlRoot() == root), static_cast<int>(item.IsEnabled()));
+        LogElementBounds(L"item", static_cast<int>(i), item);
+    }
+}
+
+void StopMenuDiagnostics(Row& row) {
+    auto& probe = row.diagnostics;
+    if (!probe.timer) return;
+    probe.timer.Stop();
+    probe.timer.Tick(probe.tick);
+    row.menu.Closed(probe.closed);
+    probe = {};
+}
+
+void StartMenuDiagnostics(Row& row) {
+    auto& probe = row.diagnostics;
+    X::DispatcherTimer timer;
+    timer.Interval(std::chrono::milliseconds(250));
+    const auto closed = row.menu.Closed([](const F::IInspectable& sender, const F::IInspectable&) {
+        const auto menu = sender.try_as<C::MenuFlyout>();
+        const auto row = std::ranges::find_if(rows, [&](const auto& entry) { return entry.menu == menu; });
+        if (row == rows.end()) return;
+        LogMenuCursor(L"closed");
+        StopMenuDiagnostics(*row);
+    });
+    probe.timer = timer;
+    probe.closed = closed;
+    probe.deadline = GetTickCount64() + 30000;
+    probe.capturePixels = Wh_GetIntSetting(L"disableMenuPixelSnapshots") == 0;
+    POINT initialCursor{};
+    if (probe.capturePixels && GetPhysicalCursorPos(&initialCursor)) probe.lastImageCursor = initialCursor;
+    try {
+        probe.tick = timer.Tick([](const F::IInspectable& sender, const F::IInspectable&) {
+            const auto timer = sender.try_as<X::DispatcherTimer>();
+            const auto row = std::ranges::find_if(rows, [&](const auto& entry) {
+                return entry.diagnostics.timer == timer;
+            });
+            if (row == rows.end() || stopping) return;
+            auto& probe = row->diagnostics;
+            try {
+                if (GetTickCount64() >= probe.deadline) {
+                    timer.Stop();
+                    Trace(L"Menu probe: 30-second cursor sampling finished");
+                    return;
+                }
+                POINT cursor{};
+                if (GetPhysicalCursorPos(&cursor)) {
+                    const auto now = GetTickCount64();
+                    if (!probe.lastCursor || cursor.x != probe.lastCursor->x ||
+                        cursor.y != probe.lastCursor->y) {
+                        probe.lastCursor = cursor;
+                        probe.cursorMovedAt = now;
+                        LogMenuCursor(L"sample");
+                    }
+                    if (probe.capturePixels && probe.images < 2 &&
+                        now - probe.cursorMovedAt >= 400 &&
+                        (!probe.lastImageCursor || std::abs(cursor.x - probe.lastImageCursor->x) >= 12 ||
+                         std::abs(cursor.y - probe.lastImageCursor->y) >= 12)) {
+                        probe.lastImageCursor = cursor;
+                        try {
+                            LogMenuCursor(L"snapshot");
+                            SaveMenuPixelSnapshot(cursor, ++probe.images);
+                        } catch (...) {
+                            Trace(L"Menu probe: snapshot save failed (0x%08X)",
+                                   static_cast<unsigned>(winrt::to_hresult().value));
+                        }
+                    }
+                }
+                if (!probe.loggedLayout && !row->itemClicks.empty() &&
+                    row->itemClicks.front().first.ActualHeight() > 0) {
+                    probe.loggedLayout = true;
+                    if (probe.capturePixels && probe.lastCursor) {
+                        try {
+                            SaveMenuPixelSnapshot(*probe.lastCursor, 0);
+                        } catch (...) {
+                            Trace(L"Menu probe: initial snapshot save failed (0x%08X)",
+                                  static_cast<unsigned>(winrt::to_hresult().value));
+                        }
+                    }
+                    try {
+                        LogMenuLayout(*row);
+                    } catch (...) {
+                        Trace(L"Menu probe: layout read failed (0x%08X)",
+                               static_cast<unsigned>(winrt::to_hresult().value));
+                    }
+                }
+            } catch (...) {
+                timer.Stop();
+                Trace(L"Menu probe: cursor sampling failed (0x%08X)",
+                       static_cast<unsigned>(winrt::to_hresult().value));
+            }
+        });
+        for (size_t i = 0; i < row.itemClicks.size(); ++i) {
+            const auto& item = row.itemClicks[i].first;
+            probe.enters.push_back(item.PointerEntered(winrt::auto_revoke,
+                [i](const F::IInspectable& sender, const X::Input::PointerRoutedEventArgs& args) {
+                    try {
+                        const auto item = sender.try_as<X::UIElement>();
+                        const auto local = args.GetCurrentPoint(item).Position();
+                        const auto root = args.GetCurrentPoint(nullptr).Position();
+                        Trace(L"Menu probe: pointer entered item index=%zu eventItemDIP=(%.2f,%.2f) eventRootDIP=(%.2f,%.2f)",
+                               i, local.X, local.Y, root.X, root.Y);
+                        if (const auto element = item.try_as<X::FrameworkElement>()) {
+                            LogElementBounds(L"hovered item", static_cast<int>(i), element);
+                        }
+                        LogMenuCursor(L"pointer entered");
+                    } catch (...) {
+                        Trace(L"Menu probe: pointer event read failed (0x%08X)",
+                               static_cast<unsigned>(winrt::to_hresult().value));
+                    }
+                }));
+        }
+        timer.Start();
+    } catch (...) {
+        StopMenuDiagnostics(row);
+        throw;
+    }
 }
 
 void ClearMenu(Row& row) {
+    StopMenuDiagnostics(row);
     for (const auto& [item, token] : row.itemClicks) item.Click(token);
     row.itemClicks.clear();
     row.menu.Items().Clear();
@@ -346,40 +878,75 @@ void ShowMenu(Row& row, const C::Slider& slider, const F::IInspectable& model,
         const bool enabled = UniqueName(shown, shown.names[i]);
         item.IsEnabled(enabled);
         if (!enabled) {
-            Wh_Log(L"Output menu item disabled: duplicate device name at index %d", i);
+            Trace(L"Output menu item disabled: duplicate device name at index %d", i);
         }
         const auto token = item.Click([weakSlider = winrt::make_weak(slider), weakModel = winrt::make_weak(model),
                                        snapshot = shown, i](auto&&, auto&&) {
-            Wh_Log(L"Native output menu item clicked: index %d", i);
+            Trace(L"Native output menu item clicked: index %d", i);
+            LogMenuCursor(L"item click");
             if (stopping) {
-                Wh_Log(L"Output selection skipped: module is stopping");
+                Trace(L"Output selection skipped: module is stopping");
                 return;
             }
             try {
                 const auto currentSlider = weakSlider.get();
                 if (!currentSlider) {
-                    Wh_Log(L"Output selection skipped: original slider no longer exists");
+                    Trace(L"Output selection skipped: original slider no longer exists");
                     return;
                 }
                 const auto currentModel = Model(currentSlider);
                 const auto shownModel = weakModel.get();
                 if (!currentModel || !shownModel || currentModel != shownModel) {
-                    Wh_Log(L"Output selection skipped: original row model unavailable or changed");
+                    Trace(L"Output selection skipped: original row model unavailable or changed");
                     return;
                 }
                 Select(currentModel, snapshot, i);
             } catch (...) {
-                Wh_Log(L"Native output selection failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+                Trace(L"Native output selection failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
             }
         });
         row.itemClicks.emplace_back(item, token);
         menu.Items().Append(item);
     }
-    Wh_Log(L"Native output menu opened with %zu options, selected index %d",
+    Trace(L"Native output menu opened with %zu options, selected index %d",
            shown.names.size(), shown.index);
+    {
+        try {
+            LogMenuEnvironment();
+            const auto outputs = Property(model, L"PossibleOutputs");
+            const auto selected = Property(model, L"SelectedOutput");
+            Trace(L"Menu probe: modelClass=%ls PossibleOutputs=%d readable=%d SelectedOutput=%d readable=%d writableFlag=%d",
+                   winrt::get_class_name(model).c_str(), static_cast<int>(!!outputs),
+                   static_cast<int>(outputs && outputs.CanRead()), static_cast<int>(!!selected),
+                   static_cast<int>(selected && selected.CanRead()),
+                   static_cast<int>(selected && selected.CanWrite()));
+        } catch (...) {
+            Trace(L"Menu probe: environment read failed (0x%08X)",
+                   static_cast<unsigned>(winrt::to_hresult().value));
+        }
+    }
     row.menu.ShowAt(row.button);
-    Wh_Log(L"Output menu constrained to XAML root: %d",
-           static_cast<int>(row.menu.IsConstrainedToRootBounds()));
+    {
+        try {
+            if (const auto bounds = row.menu.try_as<C::Primitives::IFlyoutBase6>()) {
+                Trace(L"Output menu constrained to XAML root: %d (requested=%d supported=1)",
+                       static_cast<int>(bounds.IsConstrainedToRootBounds()),
+                       static_cast<int>(bounds.ShouldConstrainToRootBounds()));
+            } else {
+                Trace(L"Menu probe: IFlyoutBase6 unavailable (supported=0)");
+            }
+        } catch (...) {
+            Trace(L"Menu probe: could not read constraint state (0x%08X)",
+                   static_cast<unsigned>(winrt::to_hresult().value));
+        }
+        try {
+            LogMenuCursor(L"opened");
+            StartMenuDiagnostics(row);
+        } catch (...) {
+            Trace(L"Menu probe: could not start diagnostics (0x%08X)",
+                   static_cast<unsigned>(winrt::to_hresult().value));
+        }
+    }
 }
 
 void StopRequest(Row& row) {
@@ -452,7 +1019,7 @@ void RemoveRow(Row& row) {
         ClearMenu(row);
         row.menu.Hide();
     } catch (...) {
-        Wh_Log(L"Detached row menu could not be closed (0x%08X)",
+        Trace(L"Detached row menu could not be closed (0x%08X)",
                static_cast<unsigned>(winrt::to_hresult().value));
     }
     if (const auto grid = row.grid.get()) {
@@ -475,7 +1042,14 @@ void AddRow(const C::Slider& slider) {
     C::ColumnDefinition column;
     C::MenuFlyout menu;
     // Keep the menu in the Quick Settings XAML root for pointer input.
-    menu.ShouldConstrainToRootBounds(true);
+    try {
+        if (const auto bounds = menu.try_as<C::Primitives::IFlyoutBase6>()) {
+            bounds.ShouldConstrainToRootBounds(true);
+        }
+    } catch (...) {
+        Trace(L"Menu probe: could not request in-root flyout (0x%08X)",
+               static_cast<unsigned>(winrt::to_hresult().value));
+    }
     X::DispatcherTimer refresh;
     refresh.Interval(std::chrono::milliseconds(150));
     C::FontIcon icon;
@@ -520,7 +1094,7 @@ void AddRow(const C::Slider& slider) {
                 if ((awaiting || (selected && *selected < cached->selection.names.size())) &&
                     generation == endpointGeneration.load()) {
                     UpdateMenuIndex(model, cached->selection, selected);
-                    Wh_Log(L"Reused cached output list");
+                    Trace(L"Reused cached output list");
                     ShowMenu(*row, slider, model, cached->selection);
                     return;
                 }
@@ -529,7 +1103,7 @@ void AddRow(const C::Slider& slider) {
             row->refresh.Interval(std::chrono::milliseconds(150));
             row->refresh.Start();
         } catch (...) {
-            Wh_Log(L"Output menu failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+            Trace(L"Output menu failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
         }
     });
     const auto tick = refresh.Tick([](auto&& sender, auto&&) {
@@ -544,7 +1118,7 @@ void AddRow(const C::Slider& slider) {
             UpdateMenuRequest(*row);
         } catch (...) {
             StopRequest(*row);
-            Wh_Log(L"Output menu refresh failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+            Trace(L"Output menu refresh failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
         }
     });
 
@@ -572,7 +1146,7 @@ void AddRow(const C::Slider& slider) {
         rows.pop_back();
         throw;
     }
-    Wh_Log(L"Added native output menu to AppVolumeLevel row");
+    Trace(L"Added native output menu to AppVolumeLevel row");
 }
 
 void Scan(const X::FrameworkElement& mixer) {
@@ -608,7 +1182,7 @@ void Scan(const X::FrameworkElement& mixer) {
                     try {
                         if (const auto current = weakMixer.get(); current && current.IsLoaded()) Scan(current);
                     } catch (...) {
-                        Wh_Log(L"Mixer container scan failed (0x%08X)",
+                        Trace(L"Mixer container scan failed (0x%08X)",
                                static_cast<unsigned>(winrt::to_hresult().value));
                     }
                 });
@@ -652,7 +1226,7 @@ void Discover(void* object) noexcept {
         }
         Scan(mixer);
     } catch (...) {
-        Wh_Log(L"Mixer hook failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+        Trace(L"Mixer hook failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
     }
 }
 
@@ -682,7 +1256,7 @@ void Teardown() {
     if (endpointEnumerator) {
         const auto result = endpointEnumerator->UnregisterEndpointNotificationCallback(endpointNotifications.get());
         if (FAILED(result)) {
-            Wh_Log(L"Could not unregister endpoint notifications (0x%08X)", static_cast<unsigned>(result));
+            Trace(L"Could not unregister endpoint notifications (0x%08X)", static_cast<unsigned>(result));
         }
         endpointEnumerator = nullptr;
         endpointNotifications = nullptr;
@@ -700,7 +1274,7 @@ void Teardown() {
         try {
             RemoveRow(row);
         } catch (...) {
-            Wh_Log(L"Could not detach a mixer row (0x%08X)",
+            Trace(L"Could not detach a mixer row (0x%08X)",
                    static_cast<unsigned>(winrt::to_hresult().value));
         }
     }
@@ -721,7 +1295,7 @@ bool HookControlCenter(HMODULE module) {
     };
     const bool resolved = WindhawkUtils::HookSymbols(module, controlCenterDllHooks,
                                                     ARRAYSIZE(controlCenterDllHooks));
-    Wh_Log(L"ControlCenter mixer hooks resolved: %d", resolved);
+    Trace(L"ControlCenter mixer hooks resolved: %d", resolved);
     return resolved;
 }
 
@@ -733,10 +1307,10 @@ void TryLateHook() noexcept {
         std::lock_guard lock(hookInstallLock);
         if (stopping) return;
         if (HookControlCenter(module) && !Wh_ApplyHookOperations()) {
-            Wh_Log(L"Could not apply late ControlCenter hooks");
+            Trace(L"Could not apply late ControlCenter hooks");
         }
     } catch (...) {
-        Wh_Log(L"Late ControlCenter initialization failed (0x%08X)",
+        Trace(L"Late ControlCenter initialization failed (0x%08X)",
                static_cast<unsigned>(winrt::to_hresult().value));
     }
 }
@@ -754,6 +1328,8 @@ HMODULE WINAPI OnLoadLibraryExW(LPCWSTR fileName, HANDLE file, DWORD flags) {
 }  // namespace
 
 BOOL Wh_ModInit() {
+    Trace(L"Native Audio Router 0.0.13 automatic diagnostics started");
+    Trace(L"Automatic pixel snapshots enabled=%d", Wh_GetIntSetting(L"disableMenuPixelSnapshots") == 0);
     if (const auto module = GetModuleHandleW(L"ControlCenter.dll")) {
         hookAttempted = true;
         return HookControlCenter(module);
@@ -788,6 +1364,6 @@ void Wh_ModBeforeUninit() {
             ui.RunAsync(Core::CoreDispatcherPriority::High, [] { Teardown(); }).get();
         }
     } catch (...) {
-        Wh_Log(L"Mixer teardown failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+        Trace(L"Mixer teardown failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
     }
 }
