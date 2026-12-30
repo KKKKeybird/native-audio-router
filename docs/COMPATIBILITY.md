@@ -5,6 +5,7 @@
 | 本机 Windows 11 26H2 x64，构建 `26300.9974` | 运行中确认 ShellHost 模块，匹配三个系统 DLL 的公开 PDB，音频探针成功运行 |
 | Windows SDK `10.0.26100.0` 与 MSVC x64 | 探针编译并链接，WinRT 诊断和 Windhawk API 声明通过编译到对象文件 |
 | Windhawk 1.7.3 便携版 x64 | 使用自带 Clang 编译并链接诊断。实际加载到 ShellHost，捕获到任务栏声音输出页的一次混合器焦点事件及 4 个应用行 |
+| 任务栏预览 `0.0.23` | Windows x64 编译及 ShellHost 加载通过，独立 XAML 测试使用模拟设备模型。实际音频切换、热插拔和 [Issue #1](https://github.com/KKKKeybird/native-audio-router/issues/1) 中报告的鼠标错位仍待验证 |
 | 任务栏预览 `0.0.1` | 在本机 ShellHost 加载，自然打开面板时加按钮。用户复测看到设备列表。单独一行只返回默认，端到端播放切换与不同 DPI 待验证 |
 | 任务栏审核候选 `0.0.7` | Windhawk Clang 构建通过，三个 ControlCenter 符号由审核工具提取并在本机 ShellHost 解析；用户复测任务栏菜单正常。取消恢复日志后，写入选择后的实际路由迁移、冷启动事件链、不同 DPI、设备热插拔和 ARM64 仍待独立验证 |
 | 任务栏预览 `0.0.5` | 已加载到同一构建的 ShellHost。快速切换选择逻辑通过模拟回归 |

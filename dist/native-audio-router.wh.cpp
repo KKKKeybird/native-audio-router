@@ -3,7 +3,7 @@
 // @name Native Audio Router
 // @description Choose a Windows output device from each Quick Settings mixer row
 // @description:zh-CN 在任务栏原生音量合成器中选择逐应用输出设备
-// @version 0.0.7
+// @version 0.0.23
 // @author KKKKeybird
 // @github https://github.com/KKKKeybird
 // @homepage https://github.com/KKKKeybird/native-audio-router
@@ -31,7 +31,7 @@ original audio stream may need playback restarted.
 
 ![Output device menu in Windows 11 Quick Settings](https://raw.githubusercontent.com/KKKKeybird/native-audio-router/main/docs/images/taskbar-output-menu.png)
 
-Tested on Windows 11 x64 build 26300.9974 with Windhawk 1.7.3. Windhawk also
+The 0.0.7 baseline was tested on Windows 11 x64 build 26300.9974 with Windhawk 1.7.3. Windhawk also
 builds this mod for ARM64, but that build has not been run or verified. Not
 tested together with Refined Quick Settings and Sound, which changes the same
 volume rows.
@@ -48,7 +48,7 @@ volume rows.
 「设置 > 系统 > 声音 > 音量合成器」操作；在那里选择「默认」即可重新跟随
 系统默认。部分应用需要重新开始播放，才能切换现有音频流。
 
-已在 Windows 11 x64 构建 26300.9974 与 Windhawk 1.7.3 上测试。Windhawk 也会
+0.0.7 基线已在 Windows 11 x64 构建 26300.9974 与 Windhawk 1.7.3 上测试。Windhawk 也会
 为 ARM64 原生构建本模块，但尚未在 ARM64 上运行或验证。未与 Refined Quick
 Settings and Sound 联合测试，该模块会修改同一批音量行。
 
@@ -78,8 +78,10 @@ for source and test status.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <list>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -125,6 +127,11 @@ struct EndpointNotifications : winrt::implements<EndpointNotifications, IMMNotif
 
 enum class MenuRequest { None, Warm, Open };
 
+struct Selection {
+    int32_t index;
+    std::vector<winrt::hstring> names;
+};
+
 struct Row {
     winrt::weak_ref<C::Grid> grid;
     winrt::weak_ref<C::Slider> slider;
@@ -138,16 +145,15 @@ struct Row {
     ULONGLONG deadline{};
     MenuRequest request{MenuRequest::None};
     winrt::weak_ref<F::IInspectable> requestModel;
+    winrt::weak_ref<F::IInspectable> menuModel;
+    Selection shown{-1, {}};
+    winrt::event_token closing{};
+    ULONGLONG retainUntil{};
 };
 
 struct Mixer {
     winrt::weak_ref<X::FrameworkElement> element;
     std::vector<std::pair<winrt::weak_ref<C::ListViewBase>, winrt::event_token>> containerEvents;
-};
-
-struct Selection {
-    int32_t index;
-    std::vector<winrt::hstring> names;
 };
 
 struct CachedOutputs {
@@ -162,7 +168,7 @@ struct Pending {
     ULONGLONG verifyUntil{};
 };
 
-[[clang::no_destroy]] std::vector<Row> rows;
+[[clang::no_destroy]] std::list<Row> rows;
 std::vector<Mixer> mixers;
 std::vector<Pending> pendingSelections;
 std::vector<CachedOutputs> outputCache;
@@ -245,7 +251,7 @@ bool UniqueName(const Selection& state, const winrt::hstring& name) {
 auto FindPending(const F::IInspectable& model) {
     const auto now = GetTickCount64();
     std::erase_if(pendingSelections, [now](const auto& entry) {
-        return !entry.model.get() || (entry.verifyUntil && now >= entry.verifyUntil);
+        return now >= entry.verifyUntil || !entry.model.get();
     });
     return std::ranges::find_if(pendingSelections, [&model](const auto& entry) {
         return entry.model.get() == model;
@@ -255,7 +261,7 @@ auto FindPending(const F::IInspectable& model) {
 void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
                      std::optional<uint32_t> reported) {
     const auto pending = FindPending(model);
-    if (pending != pendingSelections.end() && GetTickCount64() < pending->verifyUntil) {
+    if (pending != pendingSelections.end()) {
         const auto requested = std::ranges::find(selection.names, pending->applied);
         if (requested != selection.names.end() && UniqueName(selection, pending->applied)) {
             const auto index = static_cast<uint32_t>(requested - selection.names.begin());
@@ -267,81 +273,111 @@ void UpdateMenuIndex(const F::IInspectable& model, Selection& selection,
     if (reported && *reported < selection.names.size()) selection.index = static_cast<int32_t>(*reported);
 }
 
-void Select(const F::IInspectable& model, const Selection& shown, int32_t index) {
+// Never write an index from a stale menu after an endpoint change.
+bool Select(const F::IInspectable& model, const Selection& shown, int32_t index) {
     const auto current = ReadSelection(model);
-    if (!current) return;
-    if (current->names != shown.names) {
+    if (!current || current->names != shown.names) {
         std::erase_if(outputCache, [&model](const auto& entry) { return entry.model.get() == model; });
-        return;
+        return false;
     }
-    if (!UniqueName(*current, current->names[index]) ||
-        !UniqueName(*current, current->names[current->index])) {
-        return;
-    }
-    auto pending = FindPending(model);
-    const auto now = GetTickCount64();
-    const auto& reported = current->names[current->index];
+    if (index < 0 || static_cast<size_t>(index) >= current->names.size() ||
+        !UniqueName(*current, current->names[index])) return false;
+
     const auto& requested = current->names[index];
-    const bool awaiting = pending != pendingSelections.end() && now < pending->verifyUntil;
-    if (awaiting ? pending->applied == requested : current->index == index) return;
+    const auto pending = FindPending(model);
+    const bool unchanged = pending != pendingSelections.end()
+                               ? pending->applied == requested
+                               : current->index == index;
+    if (unchanged) return true;
+
     const auto property = Property(model, L"SelectedOutput");
-    if (!property) return;
-    winrt::hstring previous;
-    const bool added = pending == pendingSelections.end();
-    if (added) {
-        pendingSelections.push_back({winrt::make_weak(model), requested, 0});
-        pending = pendingSelections.end() - 1;
-    } else {
-        previous = pending->applied;
-        pending->applied = requested;
-    }
-    try {
-        property.SetValue(model, winrt::box_value(static_cast<uint32_t>(index)));
-    } catch (...) {
-        if (added) {
-            pendingSelections.pop_back();
-        } else {
-            pending->applied = previous;
-        }
-        throw;
-    }
-    pending->verifyUntil = GetTickCount64() + 1500;
+    if (!property) return false;
+    property.SetValue(model, winrt::box_value(static_cast<uint32_t>(index)));
+    // SetValue can synchronously notify XAML. Look up pending state again afterwards.
+    const auto entry = FindPending(model);
+    Pending next{winrt::make_weak(model), requested, GetTickCount64() + 1500};
+    if (entry == pendingSelections.end()) pendingSelections.push_back(std::move(next));
+    else *entry = std::move(next);
     Wh_Log(L"Requested native output index %d", index);
+    return true;
 }
 
 void ClearMenu(Row& row) {
+    row.retainUntil = 0;
+    row.menuModel = {};
     for (const auto& [item, token] : row.itemClicks) item.Click(token);
     row.itemClicks.clear();
     row.menu.Items().Clear();
+    row.shown = {-1, {}};
 }
 
-void ShowMenu(Row& row, const C::Slider& slider, const F::IInspectable& model,
-              const Selection& shown) {
-    ClearMenu(row);
-    const auto& menu = row.menu;
-    for (int32_t i = 0; i < static_cast<int32_t>(shown.names.size()); ++i) {
-        C::ToggleMenuFlyoutItem item;
-        item.Text(shown.names[i]);
-        item.IsChecked(i == shown.index);
-        item.IsEnabled(UniqueName(shown, shown.names[i]));
-        const auto token = item.Click([weakSlider = winrt::make_weak(slider), weakModel = winrt::make_weak(model),
-                                       snapshot = shown, i](auto&&, auto&&) {
-            if (stopping) return;
+auto FindRow(const C::MenuFlyout& menu) {
+    return std::ranges::find_if(rows, [&](const auto& entry) { return entry.menu == menu; });
+}
+
+void SetChecked(Row& row, int32_t index, int32_t clicked = -1) {
+    // ToggleMenuFlyoutItem toggles itself before Click, even for a repeat pick.
+    const auto old = row.shown.index;
+    if (old >= 0 && old != index) row.itemClicks.at(old).first.IsChecked(false);
+    if (clicked >= 0 && clicked != index && clicked != old)
+        row.itemClicks.at(clicked).first.IsChecked(false);
+    row.itemClicks.at(index).first.IsChecked(true);
+    row.shown.index = index;
+}
+
+void OnPick(const C::MenuFlyout& menu, const F::IInspectable& sender, int32_t index) noexcept {
+    if (stopping || !menu) return;
+    try {
+        const auto row = FindRow(menu);
+        if (row == rows.end() || index < 0 || static_cast<size_t>(index) >= row->itemClicks.size() ||
+            row->itemClicks[index].first != sender) return;
+        const auto slider = row->slider.get();
+        const auto model = slider && slider.IsLoaded() ? Model(slider) : nullptr;
+        row->retainUntil = 0;
+        bool accepted = false;
+        if (model && model == row->menuModel.get()) {
             try {
-                const auto currentSlider = weakSlider.get();
-                const auto currentModel = currentSlider ? Model(currentSlider) : nullptr;
-                if (currentModel && currentModel == weakModel.get()) {
-                    Select(currentModel, snapshot, i);
-                }
+                accepted = Select(model, row->shown, index);
             } catch (...) {
-                Wh_Log(L"Native output selection failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
+                Wh_Log(L"Windows rejected the output change (0x%08X)",
+                       static_cast<unsigned>(winrt::to_hresult().value));
             }
-        });
-        row.itemClicks.emplace_back(item, token);
-        menu.Items().Append(item);
+        }
+        if (!accepted) {
+            SetChecked(*row, row->shown.index, index);
+            return;
+        }
+        SetChecked(*row, index, index);
+        // Native item activation requests dismissal immediately after Click.
+        row->retainUntil = GetTickCount64() + 50;
+    } catch (...) {
+        // Rebuild on next open if a recycled control or XAML setter failed.
+        if (const auto row = FindRow(menu); row != rows.end()) row->menuModel = {};
+        Wh_Log(L"Native output selection failed (0x%08X)", static_cast<unsigned>(winrt::to_hresult().value));
     }
-    Wh_Log(L"Native output menu opened with %zu options, selected index %d",
-           shown.names.size(), shown.index);
+}
+
+void ShowMenu(Row& row, const F::IInspectable& model, const Selection& shown) {
+    row.retainUntil = 0;
+    if (row.menuModel.get() != model || row.shown.names != shown.names ||
+        row.itemClicks.size() != shown.names.size()) {
+        ClearMenu(row);
+        const auto weakMenu = winrt::make_weak(row.menu);
+        row.itemClicks.reserve(shown.names.size());
+        for (int32_t i = 0; i < static_cast<int32_t>(shown.names.size()); ++i) {
+            C::ToggleMenuFlyoutItem item;
+            item.Text(shown.names[i]);
+            item.IsEnabled(UniqueName(shown, shown.names[i]));
+            const auto token = item.Click([weakMenu, i](const F::IInspectable& sender, auto&&) {
+                OnPick(weakMenu.get(), sender, i);
+            });
+            row.itemClicks.emplace_back(item, token);
+            row.menu.Items().Append(item);
+        }
+        row.shown.names = shown.names;
+        row.menuModel = winrt::make_weak(model);
+    }
+    SetChecked(row, shown.index);
     row.menu.ShowAt(row.button);
 }
 
@@ -397,7 +433,7 @@ void UpdateMenuRequest(Row& row) {
     }
     if (opening) {
         UpdateMenuIndex(model, *selection, static_cast<uint32_t>(selection->index));
-        ShowMenu(row, slider, model, *selection);
+        ShowMenu(row, model, *selection);
     }
 }
 
@@ -410,6 +446,7 @@ void Remove(const Collection& collection, const Item& item) {
 void RemoveRow(Row& row) {
     row.refresh.Tick(row.tick);
     row.button.Click(row.click);
+    row.menu.Closing(row.closing);
     try {
         row.refresh.Stop();
         ClearMenu(row);
@@ -429,7 +466,7 @@ void AddRow(const C::Slider& slider) {
     if (!grid || grid.ColumnDefinitions().Size() == 0) return;
     const auto existing = std::ranges::find_if(rows, [&grid](const auto& row) { return row.grid.get() == grid; });
     if (existing != rows.end()) {
-        existing->slider = winrt::make_weak(slider);
+        if (existing->slider.get() != slider) existing->slider = winrt::make_weak(slider);
         return;
     }
     const auto model = Model(slider);
@@ -465,9 +502,9 @@ void AddRow(const C::Slider& slider) {
             const auto slider = row->slider.get();
             const auto model = slider ? Model(slider) : nullptr;
             for (auto& entry : rows) {
-                if (entry.request == MenuRequest::Open) StopRequest(entry);
+                if (entry.request == MenuRequest::Open && entry.button != clicked) StopRequest(entry);
             }
-            StopRequest(*row);
+            if (row->request != MenuRequest::None) StopRequest(*row);
             if (!model) return;
 
             const auto generation = endpointGeneration.load();
@@ -476,17 +513,20 @@ void AddRow(const C::Slider& slider) {
             });
             if (cached != outputCache.end()) {
                 const auto pending = FindPending(model);
-                const bool awaiting = pending != pendingSelections.end() && GetTickCount64() < pending->verifyUntil;
+                const bool awaiting = pending != pendingSelections.end();
                 const auto selected = awaiting ? std::nullopt : ReadSelectedIndex(model);
                 if ((awaiting || (selected && *selected < cached->selection.names.size())) &&
                     generation == endpointGeneration.load()) {
                     UpdateMenuIndex(model, cached->selection, selected);
                     Wh_Log(L"Reused cached output list");
-                    ShowMenu(*row, slider, model, cached->selection);
+                    ShowMenu(*row, model, cached->selection);
                     return;
                 }
             }
             RequestMenu(*row, model, MenuRequest::Open);
+            // Try the native model now. Only arm a timer if the list isn't ready.
+            UpdateMenuRequest(*row);
+            if (row->request == MenuRequest::None) return;
             row->refresh.Interval(std::chrono::milliseconds(150));
             row->refresh.Start();
         } catch (...) {
@@ -509,12 +549,21 @@ void AddRow(const C::Slider& slider) {
         }
     });
 
+    const auto closing = menu.Closing([](const C::Primitives::FlyoutBase& sender,
+                                         const C::Primitives::FlyoutBaseClosingEventArgs& args) {
+        if (stopping) return;
+        const auto row = FindRow(sender.try_as<C::MenuFlyout>());
+        if (row == rows.end()) return;
+        const auto until = std::exchange(row->retainUntil, 0);
+        if (until && GetTickCount64() <= until) args.Cancel(true);
+    });
+
     const auto columns = grid.ColumnDefinitions();
     column.Width({0, X::GridUnitType::Auto});
     C::Grid::SetColumn(button, static_cast<int>(columns.Size()));
     C::Grid::SetRow(button, C::Grid::GetRow(slider));
     rows.push_back({winrt::make_weak(grid), winrt::make_weak(slider), column, button,
-                    menu, click, {}, refresh, tick, 0, MenuRequest::None, {}});
+                    menu, click, {}, refresh, tick, 0, MenuRequest::None, {}, {}, {-1, {}}, closing});
     try {
         columns.Append(column);
         grid.Children().Append(button);
@@ -578,6 +627,7 @@ void Scan(const X::FrameworkElement& mixer) {
         }
         if (const auto slider = node.try_as<C::Slider>(); slider && slider.Name() == L"AppVolumeLevel") {
             AddRow(slider);
+            continue;  // Slider template children cannot contain another app row.
         }
         for (int i = X::Media::VisualTreeHelper::GetChildrenCount(node);
              i > 0 && pending.size() < budget; --i) {
@@ -665,7 +715,7 @@ void Teardown() {
                    static_cast<unsigned>(winrt::to_hresult().value));
         }
     }
-    std::vector<Row>().swap(rows);
+    std::list<Row>().swap(rows);
     std::vector<Pending>().swap(pendingSelections);
     std::lock_guard lock(dispatcherLock);
     dispatcher = nullptr;
